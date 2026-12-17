@@ -23,6 +23,7 @@ from factec.django.documentos import (
 )
 from factec.django.models import EstadoComprobante
 
+from . import tenencia
 from .models import (
     CERO,
     Asiento,
@@ -498,15 +499,22 @@ def documentos_venta(anio: int, mes: int) -> list[tuple[str, Any]]:
         "fecha_emision__month": mes,
     }
     documentos = [
-        ("factura", factura) for factura in Factura.objects.filter(**filtro).select_related("receptor")
+        ("factura", factura)
+        for factura in tenencia.filtrar_documentos(
+            Factura.objects.filter(**filtro)
+        ).select_related("receptor")
     ]
     documentos += [
         ("nota_credito", nota)
-        for nota in NotaCredito.objects.filter(**filtro).select_related("receptor")
+        for nota in tenencia.filtrar_documentos(
+            NotaCredito.objects.filter(**filtro)
+        ).select_related("receptor")
     ]
     documentos += [
         ("nota_debito", nota)
-        for nota in NotaDebito.objects.filter(**filtro).select_related("receptor")
+        for nota in tenencia.filtrar_documentos(
+            NotaDebito.objects.filter(**filtro)
+        ).select_related("receptor")
     ]
     documentos.sort(key=lambda par: (par[1].fecha_emision, par[1].pk))
     return documentos
@@ -520,10 +528,12 @@ def documentos_compra(anio: int, mes: int):
 
 def retenciones_del_mes(anio: int, mes: int):
     return (
-        Retencion.objects.filter(
-            comprobante__estado=EstadoComprobante.AUTORIZADO.value,
-            fecha_emision__year=anio,
-            fecha_emision__month=mes,
+        tenencia.filtrar_documentos(
+            Retencion.objects.filter(
+                comprobante__estado=EstadoComprobante.AUTORIZADO.value,
+                fecha_emision__year=anio,
+                fecha_emision__month=mes,
+            )
         )
         .select_related("sujeto_retenido")
         .prefetch_related("docs_sustento__impuestos", "docs_sustento__retenciones")

@@ -46,6 +46,19 @@ __all__ = [
 CERO = Decimal("0.00")
 
 
+class ManagerDeTenencia(models.Manager):
+    """El manager que deja ver solo los datos de la tienda activa.
+
+    Si el proyecto no instaló sus enganches de tienda, devuelve la consulta tal
+    cual y la contabilidad funciona como la de un solo negocio.
+    """
+
+    def get_queryset(self):
+        from . import tenencia
+
+        return tenencia.filtrar_consulta(super().get_queryset(), self.model)
+
+
 class AjusteDeLaContabilidad(models.Model):
     """Un ajuste de la contabilidad, en la propia tabla del paquete.
 
@@ -219,8 +232,10 @@ class Cuenta(models.Model):
     salen de sumar a las hijas.
     """
 
+    objects = ManagerDeTenencia()
+
     codigo = models.CharField(
-        "código", max_length=20, unique=True,
+        "código", max_length=20,
         help_text="Por niveles: 1, 1.1, 1.1.01, 1.1.01.01.",
     )
     nombre = models.CharField("nombre", max_length=200)
@@ -257,10 +272,26 @@ class Cuenta(models.Model):
 
     def clean(self) -> None:
         super().clean()
+        if self.codigo:
+            repetida = (
+                Cuenta.objects.filter(codigo=self.codigo)
+                .exclude(pk=self.pk)
+                .exists()
+            )
+            if repetida:
+                raise ValidationError(
+                    {"codigo": "Ya hay una cuenta con ese código en esta tienda."}
+                )
         padre = self.padre
         if padre is not None:
             if padre.pk == self.pk:
                 raise ValidationError({"padre": "Una cuenta no puede ser su propia madre."})
+            from . import tenencia
+
+            if not tenencia.pertenece(padre, Cuenta):
+                raise ValidationError(
+                    {"padre": "La cuenta madre pertenece a otra tienda."}
+                )
             if padre.tipo != self.tipo:
                 raise ValidationError(
                     {"padre": "La cuenta madre tiene que ser del mismo grupo."}
@@ -346,6 +377,8 @@ class PeriodoContable(models.Model):
         ABIERTO = "abierto", "Abierto"
         CERRADO = "cerrado", "Cerrado"
 
+    objects = ManagerDeTenencia()
+
     nombre = models.CharField("nombre", max_length=60)
     ejercicio = models.PositiveSmallIntegerField("ejercicio")
     mes = models.PositiveSmallIntegerField(
@@ -364,11 +397,6 @@ class PeriodoContable(models.Model):
         verbose_name = "periodo contable"
         verbose_name_plural = "periodos contables"
         ordering = ["-fecha_inicio"]
-        constraints = [
-            models.UniqueConstraint(
-                fields=["fecha_inicio", "fecha_fin"], name="conta_ec_periodo_unico"
-            )
-        ]
 
     def __str__(self) -> str:
         return f"{self.nombre} ({self.get_estado_display()})"
@@ -451,6 +479,8 @@ ORIGENES = (
 class Asiento(models.Model):
     """Una partida: lo que se debita y lo que se acredita, con su historia."""
 
+    objects = ManagerDeTenencia()
+
     numero = models.CharField("número", max_length=20, blank=True, db_index=True)
     fecha = models.DateField("fecha")
     concepto = models.CharField("concepto", max_length=300)
@@ -501,6 +531,13 @@ class Asiento(models.Model):
 
     def clean(self) -> None:
         super().clean()
+        if self.periodo_id:
+            from . import tenencia
+
+            if not tenencia.pertenece(self.periodo, PeriodoContable):
+                raise ValidationError(
+                    {"periodo": "El periodo pertenece a otra tienda."}
+                )
         if self.periodo and self.fecha and not (
             self.periodo.fecha_inicio <= self.fecha <= self.periodo.fecha_fin
         ):
@@ -641,6 +678,8 @@ class Asiento(models.Model):
 class LineaAsiento(models.Model):
     """Una línea del asiento: una cuenta, al debe o al haber."""
 
+    objects = ManagerDeTenencia()
+
     asiento = models.ForeignKey(
         Asiento, verbose_name="asiento", on_delete=models.CASCADE, related_name="lineas"
     )
@@ -673,6 +712,14 @@ class LineaAsiento(models.Model):
 
     def validar(self) -> None:
         """Cada línea va al debe o al haber, nunca a los dos ni a ninguno."""
+        from . import tenencia
+
+        if not tenencia.pertenece(self.cuenta, Cuenta):
+            raise ValidationError(
+                f"La cuenta {self.cuenta.codigo} pertenece a otra tienda."
+            )
+        if self.tercero_id and not tenencia.pertenece(self.tercero, Cliente):
+            raise ValidationError("El tercero de la línea pertenece a otra tienda.")
         if self.debe < CERO or self.haber < CERO:
             raise ValidationError("El debe y el haber no pueden ser negativos.")
         if bool(self.debe) == bool(self.haber):
@@ -700,6 +747,8 @@ class ConfiguracionContable(models.Model):
     Se llena una vez, desde «Configuración contable». Sin ella, los comprobantes se
     pueden seguir emitiendo, pero no se contabilizan automáticamente.
     """
+
+    objects = ManagerDeTenencia()
 
     nombre = models.CharField("nombre", max_length=80, default="Contabilidad principal")
     activa = models.BooleanField("activa", default=True)
@@ -818,6 +867,19 @@ class ConfiguracionContable(models.Model):
     def __str__(self) -> str:
         return self.nombre
 
+    def clean(self) -> None:
+        super().clean()
+        from . import tenencia
+
+        for campo in self._meta.fields:
+            if not campo.name.startswith("cuenta_"):
+                continue
+            valor = getattr(self, campo.name)
+            if valor is not None and not tenencia.pertenece(valor, Cuenta):
+                raise ValidationError(
+                    {campo.name: "Esa cuenta pertenece a otra tienda."}
+                )
+
     def save(self, *args: Any, **kwargs: Any) -> None:
         """Solo puede haber una configuración activa a la vez."""
         if self.activa:
@@ -853,6 +915,8 @@ class Compra(models.Model):
 
     De aquí salen el asiento de compra, el registro de compras y el ATS.
     """
+
+    objects = ManagerDeTenencia()
 
     proveedor = models.ForeignKey(
         Cliente, verbose_name="proveedor", on_delete=models.PROTECT, related_name="compras"
@@ -948,6 +1012,17 @@ class Compra(models.Model):
 
     def clean(self) -> None:
         super().clean()
+        from . import tenencia
+
+        for campo, modelo in (
+            ("proveedor", Cliente),
+            ("cuenta", Cuenta),
+            ("periodo", PeriodoContable),
+            ("asiento", Asiento),
+        ):
+            valor = getattr(self, campo)
+            if valor is not None and not tenencia.pertenece(valor, modelo):
+                raise ValidationError({campo: "Ese dato pertenece a otra tienda."})
         self.numero = "".join(c for c in (self.numero or "") if c.isdigit())
         if self.numero and len(self.numero) != 15:
             raise ValidationError({"numero": "El número del comprobante debe tener 15 dígitos."})
@@ -992,6 +1067,8 @@ class Empleado(models.Model):
     Base: artículo 43 de la LORTI y Resolución NAC-DGERCGC24-00000002, que
     actualiza el anexo de retenciones en la fuente bajo relación de dependencia.
     """
+
+    objects = ManagerDeTenencia()
 
     anio = models.PositiveSmallIntegerField("año")
     tipo_identificacion = models.CharField(
@@ -1097,11 +1174,6 @@ class Empleado(models.Model):
         verbose_name = "empleado (RDEP)"
         verbose_name_plural = "empleados (RDEP)"
         ordering = ["apellidos", "nombres"]
-        constraints = [
-            models.UniqueConstraint(
-                fields=["anio", "identificacion"], name="conta_ec_empleado_unico"
-            )
-        ]
 
     def __str__(self) -> str:
         return f"{self.apellidos} {self.nombres} ({self.anio})"
@@ -1123,6 +1195,16 @@ class Empleado(models.Model):
             valor = getattr(self, campo) or ""
             if not (2 <= len(valor) <= 100):
                 raise ValidationError({campo: "Escriba entre 2 y 100 caracteres."})
+        if self.anio and self.identificacion:
+            repetido = (
+                Empleado.objects.filter(anio=self.anio, identificacion=self.identificacion)
+                .exclude(pk=self.pk)
+                .exists()
+            )
+            if repetido:
+                raise ValidationError(
+                    {"identificacion": "Ya hay un empleado con esa identificación en este año."}
+                )
         if self.establecimiento and not (len(self.establecimiento) == 3 and self.establecimiento.isdigit()):
             raise ValidationError({"establecimiento": "El establecimiento son tres dígitos."})
         if self.pais_residencia and not (len(self.pais_residencia) == 3 and self.pais_residencia.isdigit()):

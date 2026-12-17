@@ -27,7 +27,7 @@ from personalize_options.decoradores import exigir_escritura, requiere_lectura
 
 from .ui import marco
 
-from . import anexos, informes, servicios
+from . import anexos, informes, servicios, tenencia
 from .forms import (
     GRUPOS_RDEP,
     AsientoForm,
@@ -151,7 +151,9 @@ def tablero(request: HttpRequest) -> HttpResponse:
     )
     con_asiento = Asiento.objects.filter(comprobante__isnull=False).values("comprobante_id")
     pendientes = (
-        ComprobanteEmitido.objects.filter(estado=EstadoComprobante.AUTORIZADO.value)
+        tenencia.filtrar_comprobantes(
+            ComprobanteEmitido.objects.filter(estado=EstadoComprobante.AUTORIZADO.value)
+        )
         .exclude(pk__in=con_asiento)
         .count()
     )
@@ -190,7 +192,7 @@ def contabilizar_pendientes(request: HttpRequest) -> HttpResponse:
             request,
             f"{resultado['contabilizados']} comprobante(s) contabilizados.",
         )
-    else:
+    elif not resultado["errores"]:
         messages.info(request, "No había comprobantes pendientes de contabilizar.")
     for error in resultado["errores"]:
         messages.error(request, error)

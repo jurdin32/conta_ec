@@ -21,7 +21,7 @@ from decimal import Decimal
 from typing import Any, Iterable, Optional
 
 from django.conf import settings
-from . import ajustes
+from . import ajustes, tenencia
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Sum
@@ -209,6 +209,7 @@ def crear_asiento(
 # ------------------------------------------------------ comprobantes del SRI
 
 
+@tenencia.usa_contexto("comprobante")
 def contabilizar_comprobante(comprobante: ComprobanteEmitido, usuario: Any = None) -> Optional[Asiento]:
     """Contabiliza el documento que hay detrás de un comprobante autorizado."""
     if comprobante.estado != EstadoComprobante.AUTORIZADO.value:
@@ -255,6 +256,7 @@ def _bases_por_cuenta(factura: Factura, config: ConfiguracionContable) -> dict[C
     return dict(cuentas)
 
 
+@tenencia.usa_contexto("factura")
 def contabilizar_factura(
     factura: Factura,
     *,
@@ -332,6 +334,7 @@ def contabilizar_factura(
     )
 
 
+@tenencia.usa_contexto("nota_credito")
 def contabilizar_nota_credito(
     nota: NotaCredito,
     *,
@@ -382,6 +385,7 @@ def contabilizar_nota_credito(
     )
 
 
+@tenencia.usa_contexto("nota_debito")
 def contabilizar_nota_debito(
     nota: NotaDebito,
     *,
@@ -446,6 +450,7 @@ def _bases_de_liquidacion(liquidacion: LiquidacionCompra) -> tuple[Decimal, Deci
     return base_iva, base_cero
 
 
+@tenencia.usa_contexto("liquidacion")
 def contabilizar_liquidacion(
     liquidacion: LiquidacionCompra,
     *,
@@ -486,6 +491,7 @@ def contabilizar_liquidacion(
     return contabilizar_compra(compra, usuario=usuario, comprobante=comprobante)
 
 
+@tenencia.usa_contexto("compra")
 def contabilizar_compra(
     compra: Compra,
     *,
@@ -598,6 +604,7 @@ def _datos_de_compra_desde_sustento(
     }
 
 
+@tenencia.usa_contexto("retencion")
 def contabilizar_retencion(
     retencion: Retencion,
     *,
@@ -683,26 +690,44 @@ def contabilizar_retencion(
     )
 
 
+def _texto_de_error(error: Exception) -> str:
+    """El mensaje legible del error, sin la lista con corchetes de ValidationError."""
+    if isinstance(error, ValidationError):
+        mensajes = [str(mensaje) for mensaje in error.messages if str(mensaje).strip()]
+        if mensajes:
+            return " ".join(mensajes)
+    return str(error).strip()
+
+
 def contabilizar_pendientes(usuario: Any = None) -> dict[str, Any]:
     """Contabiliza los comprobantes autorizados que quedaron sin asiento.
 
     Sirve para cuando la emisión la hizo el worker o el admin. Devuelve cuántos
-    se contabilizaron y los errores que hubo, para enseñarlos.
+    se contabilizaron y los errores que hubo, para enseñarlos. Un mismo error
+    que afecta a varios comprobantes se informa una sola vez, con su conteo.
     """
     hechos = 0
-    errores: list[str] = []
+    por_error: dict[str, list[str]] = {}
     comprobantes = (
-        ComprobanteEmitido.objects.filter(estado=EstadoComprobante.AUTORIZADO.value)
+        tenencia.filtrar_comprobantes(
+            ComprobanteEmitido.objects.filter(estado=EstadoComprobante.AUTORIZADO.value)
+        )
         .order_by("fecha_emision", "pk")
     )
     for comprobante in comprobantes:
         try:
             asiento = contabilizar_comprobante(comprobante, usuario=usuario)
         except Exception as error:  # noqa: BLE001 - se informa, no se corta el lote
-            errores.append(f"{comprobante}: {error}")
+            por_error.setdefault(_texto_de_error(error), []).append(str(comprobante))
             continue
         if asiento is not None:
             hechos += 1
+    errores: list[str] = []
+    for mensaje, afectados in por_error.items():
+        if len(afectados) == 1:
+            errores.append(f"{afectados[0]}: {mensaje}")
+        else:
+            errores.append(f"{mensaje} ({len(afectados)} comprobantes afectados)")
     return {"contabilizados": hechos, "errores": errores}
 
 

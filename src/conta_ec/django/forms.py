@@ -8,7 +8,7 @@ from typing import Any
 
 from django import forms
 from django.forms import BaseInlineFormSet, inlineformset_factory
-from factec.django.documentos import Cliente
+from factec.django.documentos import Cliente, Retencion
 from factec.django.models import TipoComprobante
 from factec.sri.fechas import hoy_en_ecuador
 
@@ -21,6 +21,7 @@ desplegable = _campos.desplegable
 fecha = _campos.fecha
 numero = _campos.numero
 
+from . import tenencia
 from .models import (
     CERO,
     Asiento,
@@ -138,7 +139,9 @@ class LineaAsientoForm(forms.ModelForm):
             activa=True, permite_movimientos=True
         ).order_by("codigo")
         self.fields["cuenta"].empty_label = "Elija una cuenta"
-        self.fields["tercero"].queryset = Cliente.objects.order_by("razon_social")
+        self.fields["tercero"].queryset = tenencia.filtrar_clientes(
+            Cliente.objects.order_by("razon_social")
+        )
         self.fields["tercero"].empty_label = "Sin tercero"
         self.fields["tercero"].required = False
         self.fields["descripcion"].required = False
@@ -243,6 +246,12 @@ class CompraForm(forms.ModelForm):
             activa=True, permite_movimientos=True
         ).order_by("codigo")
         self.fields["cuenta"].required = False
+        self.fields["proveedor"].queryset = tenencia.filtrar_clientes(
+            Cliente.objects.order_by("razon_social")
+        )
+        self.fields["retencion"].queryset = tenencia.filtrar_documentos(
+            Retencion.objects.order_by("-fecha_emision")
+        )
         self.fields["retencion"].required = False
         self.fields["autorizacion"].required = False
         for campo in (

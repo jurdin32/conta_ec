@@ -232,6 +232,21 @@ class PruebasDeContabilizacionAutomatica(BaseContabilidad):
         servicios.contabilizar_factura(factura, comprobante=factura.comprobante)
         self.assertEqual(Asiento.objects.count(), antes)
 
+    def test_pendientes_agrupa_el_mismo_error(self) -> None:
+        self.factura(clave="6" * 49, numero="000000001")
+        self.factura(clave="7" * 49, numero="000000002")
+        Asiento.objects.all().delete()
+        ConfiguracionContable.objects.all().delete()
+
+        resultado = servicios.contabilizar_pendientes()
+
+        self.assertEqual(resultado["contabilizados"], 0)
+        self.assertEqual(len(resultado["errores"]), 1)
+        error = resultado["errores"][0]
+        self.assertIn("No hay configuración contable", error)
+        self.assertIn("2 comprobantes afectados", error)
+        self.assertNotIn("['", error)
+
     def test_sustento_02_no_usa_credito_tributario(self) -> None:
         compra = Compra.objects.create(
             proveedor=self.proveedor,
